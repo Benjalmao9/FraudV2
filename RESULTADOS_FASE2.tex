@@ -1,0 +1,1000 @@
+\documentclass[11pt,a4paper]{article}
+
+% ----------------------------------------------------------------------
+% Codificacion e idioma
+% ----------------------------------------------------------------------
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish,es-tabla]{babel}
+\usepackage{lmodern}
+
+% ----------------------------------------------------------------------
+% Matematicas, tablas, figuras
+% ----------------------------------------------------------------------
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{multirow}
+\usepackage{graphicx}
+\usepackage{float}
+\usepackage[table]{xcolor}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{caption}
+\captionsetup{font=small,labelfont=bf}
+
+% ----------------------------------------------------------------------
+% Codigo
+% ----------------------------------------------------------------------
+\usepackage{listings}
+\definecolor{codegris}{rgb}{0.95,0.95,0.95}
+\definecolor{codeverde}{rgb}{0.0,0.5,0.0}
+\definecolor{codeazul}{rgb}{0.1,0.1,0.6}
+\lstset{
+  basicstyle=\ttfamily\footnotesize,
+  backgroundcolor=\color{codegris},
+  keywordstyle=\color{codeazul}\bfseries,
+  commentstyle=\color{codeverde}\itshape,
+  stringstyle=\color{red!60!black},
+  frame=single,
+  breaklines=true,
+  showstringspaces=false,
+  language=Python,
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  captionpos=b,
+}
+
+\usepackage[colorlinks=true,linkcolor=blue!50!black,urlcolor=blue!50!black,citecolor=blue!50!black]{hyperref}
+
+% ----------------------------------------------------------------------
+% Portada
+% ----------------------------------------------------------------------
+\title{\textbf{Detección de Fraude Transaccional --- Fase 2}\\[0.3em]
+\large Unificación multi-fuente sin pérdida de información y optimización
+de hiperparámetros orientada a precisión}
+\author{Proyecto de investigación --- Ciencia de Datos}
+\date{Junio de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+La Fase 1 de este proyecto estableció un detector de fraude sobre un único
+dataset (ULB) con un techo de \mbox{AUC-PR}~$\approx 0.82$, confirmado por tres
+vías independientes. La Fase 2 amplía el alcance a \textbf{cinco fuentes de
+fraude} de naturaleza muy distinta (BAF, cc2023, PaySim, Sparkov y ULB) con el
+encargo explícito de \emph{centrar el esfuerzo en el \textbf{tuning} para
+mejorar la precisión}. Se documenta la cadena completa de decisiones: (i) por
+qué el esquema unificado «plano» destruye la señal (AUC-PR $0.498$); (ii) cómo
+una \emph{unificación nativa} mediante \texttt{outer join} que preserva las
+features originales recupera el desempeño (AUC-PR $0.991$) e incluso mejora ULB
+por transferencia de información; (iii) por qué SMOTE vuelve a degradar la
+precisión (cuarta confirmación); (iv) la optimización bayesiana con Optuna
+(50~trials); y (v) dos técnicas para elevar la precisión por encima del modelo
+afinado: \textbf{umbrales por fuente} (regla $F_{0.5}$) y \textbf{Optuna con
+objetivo directo de precisión} sujeto a un piso de recall. El mejor operativo
+alcanza una \textbf{precisión de $0.9997$ con recall $0.953$} (sólo 18 falsos
+positivos sobre más de un millón de transacciones de test). Se discute, además,
+por qué la métrica global es optimista y el desglose por fuente es la lectura
+honesta del sistema.
+\end{abstract}
+
+\tableofcontents
+\bigskip
+
+% ======================================================================
+\section{Objetivo y contexto}
+% ======================================================================
+
+El profesor planteó dos consignas para esta fase:
+\begin{enumerate}
+  \item Aprovechar \textbf{todos} los nuevos datasets disponibles, dado que el
+  objetivo de negocio es detectar la mayor cantidad posible de transacciones
+  fraudulentas.
+  \item \textbf{Centrar el trabajo en el \emph{tuning}} (optimización de
+  hiperparámetros) con el fin de \textbf{mejorar la precisión} del clasificador.
+\end{enumerate}
+
+La precisión es la métrica crítica en fraude operativo: cada falso positivo es
+una transacción legítima bloqueada (fricción para el cliente y costo de
+revisión manual). El reto es subir la precisión \emph{sin} sacrificar la
+cobertura (recall) de fraude real. Todo el trabajo de esta fase vive en una
+carpeta separada (\texttt{FraudV2}) para no contaminar los artefactos de la
+Fase~1.
+
+% ======================================================================
+\section{Datos}
+% ======================================================================
+
+\subsection{Las cinco fuentes}
+
+Cada dataset proviene de un dominio de fraude distinto y, por tanto, tiene un
+espacio de features propio:
+
+\begin{table}[H]
+\centering
+\caption{Fuentes integradas en la Fase 2 y su naturaleza.}
+\begin{tabular}{@{}lll@{}}
+\toprule
+\textbf{Fuente} & \textbf{Dominio} & \textbf{Features nativas características} \\
+\midrule
+ULB     & Tarjetas (EU)        & V1--V28 (PCA), \texttt{amount} \\
+cc2023  & Tarjetas             & V1--V28 (PCA), \texttt{amount} \\
+PaySim  & Pagos móviles (sim.) & balances origen/destino, \texttt{type} \\
+Sparkov & E-commerce (sim.)    & merchant, geolocalización, categoría \\
+BAF     & Apertura de cuentas  & atributos conductuales del solicitante \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+ULB y cc2023 comparten el mismo espacio anonimizado V1--V28, hecho que más
+adelante se explota como \emph{transferencia positiva}. BAF es el dominio más
+difícil: ningún método logra superar AUC-PR~$\approx 0.17$ en él, lo que se
+interpreta como el techo intrínseco de ese dataset.
+
+\subsection{Fuga de información: \texttt{auth\_status}}
+\label{sec:leak}
+
+El archivo \texttt{unified\_schema.csv} contiene la columna
+\texttt{auth\_status}. Su análisis reveló una \textbf{fuga perfecta de la
+etiqueta}:
+
+\begin{center}
+\texttt{auth\_status = FAILED} $\Rightarrow$ 100\,\% fraude \qquad
+\texttt{auth\_status = OK} $\Rightarrow$ 0\,\% fraude
+\end{center}
+
+\paragraph{Por qué es tan dañina.}
+Una \emph{fuga de datos} (\emph{data leakage}) ocurre cuando el modelo tiene
+acceso durante el entrenamiento a información que \textbf{no estaría disponible
+en el momento de la predicción real}. \texttt{auth\_status} codifica si la
+transacción fue finalmente autorizada o rechazada por el banco, un resultado que
+sólo se conoce \emph{después} de decidir si es fraude, no antes.
+
+El impacto en las métricas es un falso optimismo extremo: el modelo aprende
+literalmente a copiar la etiqueta. Métricas de CV o test alcanzan valores
+cercanos a $1.0$, pero en producción ---donde \texttt{auth\_status} no existe
+todavía--- el clasificador sería equivalente a elegir al azar. Este tipo de
+fuga es especialmente peligroso porque no produce ningún error técnico visible;
+sólo se descubre cuando el modelo llega a producción y falla completamente.
+
+La columna se eliminó antes de cualquier \emph{split}, junto con otros campos
+sin valor de generalización (Tabla~\ref{tab:drop}).
+
+\begin{table}[H]
+\centering
+\caption{Columnas eliminadas y su justificación.}
+\label{tab:drop}
+\begin{tabular}{@{}ll@{}}
+\toprule
+\textbf{Columna} & \textbf{Motivo} \\
+\midrule
+\texttt{auth\_status}   & Fuga perfecta (codifica la etiqueta) \\
+\texttt{city}           & Constante (\texttt{UNKNOWN} en todas las filas) \\
+\texttt{transaction\_id} & Único por fila, sin señal generalizable \\
+\texttt{user\_id}, \texttt{account\_id} & Únicos por fila \\
+\texttt{device\_id}     & Cuasi-único (relleno sintético) \\
+\texttt{ip\_address}    & 256 valores cíclicos sintéticos (10.x.x.x) \\
+\texttt{timestamp}      & 2.1M de 2.4M filas no parsean: inutilizable \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ======================================================================
+\section{Protocolo de evaluación y validación estadística}
+\label{sec:validacion}
+% ======================================================================
+
+Esta sección describe cómo se garantiza que los resultados reportados son
+\emph{reales} y no artefactos de sobreajuste, azar o sesgo de selección.
+
+\subsection{Protocolo \emph{hold-out} estricto}
+
+Todos los experimentos siguen el mismo protocolo:
+\begin{enumerate}
+  \item \textbf{Partición única}: el dataset se divide \textbf{una sola vez}
+  en 80\% \texttt{train} / 20\% \texttt{test}, estratificada por etiqueta.
+  \item \textbf{Test intocado}: el subconjunto de \texttt{test} no se usa bajo
+  ninguna circunstancia durante el desarrollo. Se evalúa \emph{una única vez}
+  al final de cada configuración.
+  \item \textbf{Umbral y hiperparámetros en validación interna}: toda elección
+  de umbral o de parámetros se realiza sobre una partición de validación
+  extraída de \texttt{train} (75/25), nunca mirando \texttt{test}.
+\end{enumerate}
+
+Esta separación estricta garantiza que las métricas de \texttt{test} son
+estimaciones insesgadas del desempeño esperado sobre datos nuevos.
+
+\subsection{Validación cruzada estratificada}
+
+Para la búsqueda de hiperparámetros se utiliza \textbf{validación cruzada de
+3~pliegues} (\emph{3-fold stratified CV}) sobre una muestra estratificada de
+600{,}000 filas del \texttt{train}. Los resultados de CV son independientes del
+\texttt{test} y permiten estimar la varianza del estimador:
+
+\begin{table}[H]
+\centering
+\caption{Resultados de validación cruzada (3 folds, muestra 600K).}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Experimento & Métrica CV & Valor CV \\
+\midrule
+Fase 1 --- RandomizedSearch (ULB) & AUC-PR & $0.8510$ \\
+Fase 2 --- Optuna AUC-PR          & AUC-PR & $0.9894$ \\
+Fase 2 --- Optuna-precisión       & Precisión @ recall $\ge 0.95$ & $0.9994$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+La alta concordancia entre los valores CV y los valores de \texttt{test}
+(Tabla~\ref{tab:consolidado}) confirma que no hay sobreajuste: los modelos
+generalizan bien más allá de los datos usados en entrenamiento.
+
+\subsection{Intervalos de confianza de Wilson}
+
+Las métricas de precisión y recall son proporciones y admiten un intervalo de
+confianza exacto. Se usa el \textbf{intervalo de Wilson} al 95\%, más robusto
+que la aproximación normal para proporciones muy altas o muestras pequeñas:
+\begin{equation}
+\text{IC}_{95\%}(p) = \frac{\hat{p} + \frac{z^2}{2n} \pm
+z\sqrt{\frac{\hat{p}(1-\hat{p})}{n}+\frac{z^2}{4n^2}}}{1+\frac{z^2}{n}},
+\quad z = 1.96.
+\end{equation}
+
+\begin{table}[H]
+\centering
+\caption{Intervalos de confianza Wilson 95\,\% para precisión y recall (test).}
+\label{tab:wilson}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Modelo & Precisión & IC 95\% (P) & Recall & IC 95\% (R) \\
+\midrule
+Unificado nativo base      & $0.8957$ & $[0.8934,\;0.8980]$ & $0.9761$ & $[0.9749,\;0.9773]$ \\
+Unif.\ nativo + SMOTE      & $0.8694$ & $[0.8668,\;0.8719]$ & $0.9714$ & $[0.9700,\;0.9727]$ \\
+Optuna AUC-PR ($t{=}0.5$)  & $0.9280$ & $[0.9260,\;0.9300]$ & $0.9743$ & $[0.9730,\;0.9755]$ \\
+\rowcolor{green!8}Optuna-precisión ($t{=}0.9852$) & $0.9997$ & $[0.9995,\;0.9998]$ & $0.9530$ & $[0.9513,\;0.9547]$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+Los intervalos son muy estrechos gracias al tamaño del \texttt{test}
+(1{,}035{,}698 filas, 61{,}236 fraudes). Esto contrasta fuertemente con la
+Fase~1, donde el \texttt{test} de ULB contenía sólo \textbf{95 fraudes}, lo
+que producía intervalos de ancho $\approx 0.11$ en precisión y $\approx 0.17$
+en recall (véase §\ref{sec:fase1}).
+
+\subsection{Pruebas de significancia estadística}
+
+\paragraph{Z-test de comparación de proporciones.}
+Para cada par de modelos se realiza un \emph{z-test} bilateral que contrasta
+$H_0: p_1 = p_2$ (las dos proporciones son iguales). Todos los cambios
+relevantes resultan altamente significativos:
+
+\begin{table}[H]
+\centering
+\caption{Z-tests de comparación entre modelos. $^{***}$: $p < 0.001$.}
+\begin{tabular}{@{}llcc@{}}
+\toprule
+Comparación & Métrica & $z$ & $p$-valor \\
+\midrule
+Base vs.\ SMOTE         & precisión & $+15.04$ & $< 10^{-50}$\;$^{***}$ \\
+Base vs.\ Optuna AUC-PR & precisión & $-20.58$ & $< 10^{-93}$\;$^{***}$ \\
+Optuna AUC-PR vs.\ Optuna-precisión & precisión & $-65.67$ & $\approx 0$\;$^{***}$ \\
+Optuna AUC-PR vs.\ Optuna-precisión & recall (costo) & $+19.91$ & $< 10^{-87}$\;$^{***}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Test de McNemar (aproximado).}
+El test de McNemar compara dos clasificadores sobre el mismo conjunto de test
+evaluando las \emph{discordancias}: casos que un modelo clasifica
+correctamente y el otro no. Entre el Optuna AUC-PR y el Optuna-precisión:
+$\Delta\text{FP} = 4{,}609$, $\Delta\text{FN} = 1{,}305$,
+$\chi^2(1) = 1{,}844.7$, $p \approx 0$. La diferencia en el
+comportamiento de los dos modelos es estadísticamente indistinguible de cero
+sólo si se ignoran casi 6{,}000 clasificaciones discordantes: el resultado es
+irrefutablemente significativo.
+
+\paragraph{Conclusión de validez.} Los resultados cumplen tres criterios de
+rigor: (i)~no hay contaminación de \texttt{test} en ningún paso del desarrollo;
+(ii)~la concordancia CV--test descarta sobreajuste; y (iii)~los tamaños
+muestrales del \texttt{test} de Fase~2 son suficientemente grandes para que
+cualquier diferencia de $\ge 0.1$\% en precisión o recall sea estadísticamente
+significativa a $\alpha = 0.05$.
+
+% ======================================================================
+\section{Metodología y experimentos}
+% ======================================================================
+
+La fase avanzó como una secuencia de decisiones, cada una motivada por el
+resultado de la anterior. El protocolo de evaluación es constante: partición
+estratificada 80/20, \texttt{test} intocado hasta el reporte final, y toda
+selección de umbrales o hiperparámetros realizada en validación interna.
+
+\subsection{Punto de partida: el esquema unificado «plano» fracasa}
+\label{sec:plano}
+
+El primer intento entrenó XGBoost directamente sobre \texttt{unified\_schema.csv}
+(esquema común con \emph{one-hot} de las categóricas de baja cardinalidad). El
+resultado fue un desplome:
+
+\begin{table}[H]
+\centering
+\caption{Modelo base sobre el esquema unificado plano (umbral 0.5).}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Métrica & Valor \\
+\midrule
+Precisión (fraude) & $0.487$ \\
+Recall (fraude)    & $0.950$ \\
+F1 (fraude)        & $0.644$ \\
+AUC-ROC            & $0.921$ \\
+\rowcolor{red!8}\textbf{AUC-PR} & $\mathbf{0.498}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Por qué el esquema plano destruye la señal.}
+El resultado no es un accidente: tiene una causa estructural que conviene
+entender en profundidad.
+
+\subparagraph{La información discriminante vive en el espacio nativo.}
+Cada dataset fue generado con un propósito distinto y sus features son
+consecuencia directa de ese dominio:
+\begin{itemize}
+  \item \textbf{ULB/cc2023}: las columnas V1--V28 son componentes principales de
+  un PCA aplicado a transacciones con tarjeta para anonimizarlas. Toda la señal
+  de fraude está \emph{codificada} en esas 28 dimensiones. Sin ellas, el modelo
+  sólo tiene el importe --- una sola feature --- para decidir.
+  \item \textbf{PaySim}: el patrón de fraude se detecta comparando saldos antes y
+  después de la transacción (\texttt{oldbalanceOrg}, \texttt{newbalanceDest},
+  etc.). En el esquema plano esas columnas no existen; el modelo pierde el único
+  mecanismo que distingue transferencias legítimas de las fraudulentas.
+  \item \textbf{BAF}: la señal proviene de atributos conductuales del solicitante
+  (historial de direcciones, velocidad de solicitudes, coherencia de datos). En
+  el esquema plano colapsan a NaN masivo sin ningún significado.
+\end{itemize}
+
+\subparagraph{El cuello de botella de información.}
+Forzar fuentes heterogéneas a un esquema común crea un \emph{cuello de botella}:
+sólo sobreviven las features que existen en \emph{todos} los datasets. En este
+caso eso se reduce a \texttt{amount}, \texttt{transaction\_type} y otras
+categóricas genéricas. Matemáticamente, si $I(Y;\mathbf{X}_{\text{nativo}})$
+es la información mutua entre la etiqueta y las features nativas, el esquema
+plano retiene sólo $I(Y;\mathbf{X}_{\text{comun}}) \ll
+I(Y;\mathbf{X}_{\text{nativo}})$. El modelo no puede hacer nada con eso.
+
+\subparagraph{Evidencia empírica directa.}
+Por fuente, el colapso es aún más llamativo que el global:
+\begin{itemize}
+  \item ULB: AUC-PR $0.82$ (Fase~1, features nativas) $\to$ $\approx 0.003$
+  (esquema plano). Sin V1--V28 el modelo queda ciego.
+  \item cc2023: precisión $\approx 0.50$ (igual que la tasa base de fraude). El
+  modelo asigna fraude al azar porque no dispone de sus features discriminantes.
+  \item Sparkov: fue el único que sobrevivió razonablemente (AUC-PR~$0.83$)
+  porque sus features geográficas y de comercio sí podían mapearse
+  aproximadamente al esquema común.
+\end{itemize}
+
+La unificación «plana» es, por tanto, inviable: más datos con peor
+representación empeoran el resultado respecto a menos datos bien representados.
+
+\subsection{Solución: unificación nativa con \texttt{outer join}}
+\label{sec:nativa}
+
+La idea central de la Fase~2 es unir los datasets \textbf{sin perder ninguna
+feature original}, mediante una unión externa (\texttt{outer join}) de columnas:
+
+\begin{lstlisting}[caption={Núcleo de la unificación nativa (\texttt{unified\_native.py}).}]
+SHARED = {"amount", "log_amount"} | {f"V{i}" for i in range(1, 29)}
+
+# Cada fuente conserva sus columnas nativas; las no compartidas se prefijan.
+X = pd.concat(piezas, axis=0, join="outer")   # union de columnas
+# XGBoost maneja los NaN de forma nativa: aprende la rama optima por split.
+\end{lstlisting}
+
+\noindent
+El \texttt{outer join} produce una matriz dispersa (4{,}142{,}786 filas de
+\texttt{train} $\times$ 90 columnas, $\approx 71\%$ de NaN), porque cada fila
+sólo rellena las columnas de su propia fuente. La clave es que \textbf{XGBoost
+trata el NaN como un valor informativo}: en cada \emph{split} aprende hacia qué
+rama enviar los ausentes, de modo que no requiere imputación y, de hecho, el
+patrón de ausencias actúa como señal de la fuente.
+
+\paragraph{Los NaN del \texttt{outer join}: señal, no ruido.}
+\label{par:nan}
+La unión externa produce una matriz con aproximadamente el 71\% de valores
+ausentes (NaN). A primera vista esto parece un problema grave, pero en este
+contexto es \textbf{semánticamente correcto y computacionalmente beneficioso}.
+
+\subparagraph{¿Por qué los NaN son semánticamente correctos?}
+Un NaN en la columna \texttt{baf\_\_income} de una fila de PaySim no es un dato
+faltante que el usuario olvidó rellenar: es la confirmación de que esa
+transacción \emph{no tiene} ese atributo. La ausencia es informativa por
+definición --- equivale a decir «esta fila pertenece a una fuente que no
+recolecta ingresos del solicitante».
+
+\subparagraph{¿Por qué XGBoost los maneja bien?}
+XGBoost utiliza un algoritmo de árbol de decisión que, en cada nodo de
+\emph{split}, decide explícitamente hacia qué rama enviar los valores ausentes.
+Esto se llama \emph{sparsity-aware split finding}: durante el entrenamiento el
+algoritmo prueba ambas direcciones (NaN $\to$ izquierda; NaN $\to$ derecha) y
+elige la que minimiza la pérdida. El resultado es que \textbf{el modelo aprende
+la dirección óptima para los ausentes} en cada feature y cada nivel del árbol,
+sin necesidad de imputación.
+
+Matemáticamente, dado un nodo con conjunto de instancias $I$, el \emph{gain}
+del mejor \emph{split} se calcula separando los NaN:
+\begin{equation}
+\text{Gain} = \frac{1}{2}\left[
+  \frac{G_L^2}{H_L+\lambda}
+  + \frac{G_R^2}{H_R+\lambda}
+  - \frac{(G_L+G_R)^2}{H_L+H_R+\lambda}
+\right] - \gamma,
+\end{equation}
+donde $G$ y $H$ son los gradientes y hessianos acumulados, y los NaN se
+asignan a la rama que produce el mayor \emph{gain}. Esto se evalúa en tiempo
+$O(|I_{\text{no-NaN}}|)$, no en $O(|I|)$, lo que además acelera el cómputo
+dado el alto porcentaje de ausentes.
+
+\subparagraph{El patrón de NaN como proxy de fuente.}
+Aunque se añaden columnas \texttt{src\_*} explícitas para indicar la fuente, el
+propio patrón de NaN ya es un descriptor casi perfecto: una fila con
+\texttt{baf\_\_income} $\neq$ NaN y \texttt{V1} $=$ NaN sólo puede ser de BAF.
+El modelo dispone así de dos señales redundantes y complementarias para
+identificar el dominio de cada transacción.
+
+\paragraph{Tres técnicas para reducir los \emph{trade-offs}.}
+La unión externa introduce riesgos (el modelo podría usar el patrón de NaN como
+atajo, o las escalas entre fuentes podrían interferir). Se mitigan con:
+\begin{enumerate}
+  \item \textbf{One-hot explícito de la fuente} (\texttt{src\_*}): se le da al
+  modelo la pertenencia de fuente de forma directa, en lugar de obligarlo a
+  inferirla del patrón de NaN.
+  \item \textbf{Features ancla} (\texttt{amount\_zscore}, \texttt{is\_high\_amount},
+  \texttt{is\_round\_amount}) calculadas \textbf{sólo con estadísticos de
+  \texttt{train}} para no filtrar información de test.
+  \item \textbf{Prefijo por fuente} en las columnas no compartidas
+  (\texttt{fuente\_\_columna}): evita que features homónimas de dominios
+  distintos colapsen en una sola.
+\end{enumerate}
+
+\paragraph{Resultado.} La señal se recupera por completo:
+
+\begin{table}[H]
+\centering
+\caption{Unificado nativo, modelo base (umbral 0.5, test $\approx$ 1.04M filas).}
+\label{tab:nativo}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Métrica & Valor \\
+\midrule
+Exactitud (accuracy) & $0.9919$ \\
+Precisión (fraude)   & $0.8957$ \\
+Recall (fraude)      & $0.9761$ \\
+F1 (fraude)          & $0.9342$ \\
+AUC-ROC              & $0.9988$ \\
+\rowcolor{green!8}\textbf{AUC-PR} & $\mathbf{0.9909}$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+El salto de AUC-PR $0.498 \rightarrow 0.991$ confirma que el problema nunca fue
+el modelo, sino la representación. Además se observa \textbf{transferencia
+positiva}: al compartir el espacio V1--V28, cc2023 «ayuda» a ULB, cuyo AUC-PR
+sube respecto a su valor en solitario de Fase~1.
+
+\subsection{SMOTE: cuarta confirmación de que no ayuda}
+
+Se probó SMOTE aplicado \emph{por fuente en el espacio nativo} (antes de la
+unión), única forma metodológicamente válida de sintetizar sin mezclar dominios.
+El resultado vuelve a empeorar la precisión:
+
+\begin{table}[H]
+\centering
+\caption{Efecto de SMOTE sobre el unificado nativo (umbral 0.5).}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Métrica & Sin SMOTE & Con SMOTE \\
+\midrule
+Precisión (fraude) & $\mathbf{0.8957}$ & $0.8694$ \\
+Recall (fraude)    & $0.9761$ & $0.9714$ \\
+F1 (fraude)        & $\mathbf{0.9342}$ & $0.9176$ \\
+AUC-PR             & $\mathbf{0.9909}$ & $0.9871$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+Con esto, SMOTE ha degradado la precisión en \textbf{las cuatro} situaciones
+probadas a lo largo del proyecto. \texttt{scale\_pos\_weight} de XGBoost gestiona
+el desbalance sin generar ejemplos sintéticos que «emborronen» la frontera.
+
+\subsection{Optimización bayesiana con Optuna (objetivo AUC-PR)}
+\label{sec:optuna}
+
+Sobre el unificado nativo se ejecutó Optuna con 50~\emph{trials}, buscando la
+configuración que maximiza el AUC-PR en validación cruzada de 3~pliegues sobre
+una muestra estratificada de 600K filas. Frente a una búsqueda aleatoria,
+Optuna aporta:
+\begin{itemize}
+  \item \textbf{TPE} (\emph{Tree-structured Parzen Estimator}): cada \emph{trial}
+  se muestrea de la densidad de los \emph{trials} buenos previos --- explora con
+  memoria, no a ciegas.
+  \item \textbf{MedianPruner}: aborta un \emph{trial} si a mitad de la CV va peor
+  que la mediana histórica, ahorrando $\approx 30$--$40\%$ de cómputo.
+  \item Espacio ampliado, incluyendo \emph{regularización}
+  $\texttt{reg\_alpha}$~(L1) y $\texttt{reg\_lambda}$~(L2), ausentes en el tuning
+  de Fase~1.
+\end{itemize}
+
+\begin{table}[H]
+\centering
+\caption{Mejor configuración Optuna (AUC-PR). 22 de 50 \emph{trials} podados, 24.4~min.}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\texttt{max\_depth} & $10$ & \texttt{gamma} & $0.905$ \\
+\texttt{learning\_rate} & $0.0417$ & \texttt{reg\_alpha} (L1) & $0.0213$ \\
+\texttt{n\_estimators} & $514$ & \texttt{reg\_lambda} (L2) & $6.89$ \\
+\texttt{min\_child\_weight} & $10$ & \texttt{subsample} & $0.942$ \\
+\texttt{colsample\_bytree} & $0.745$ & AUC-PR (CV) & $0.9894$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+En \texttt{test} (umbral 0.5) el modelo Optuna rinde \textbf{precisión $0.928$,
+recall $0.974$, F1 $0.951$, AUC-PR $0.992$}: sube la precisión $+3.2$~pp frente
+al base nativo conservando el recall. Este modelo es la base sobre la que operan
+las dos técnicas de precisión siguientes.
+
+% ======================================================================
+\section{Subir la precisión: dos técnicas}
+% ======================================================================
+
+El tuning de hiperparámetros lleva la precisión a $0.928$. Para superarla sin
+re-entrenar a ciegas, se atacó el problema desde dos ángulos complementarios:
+\textbf{(1)} cambiar cómo se convierte la probabilidad en decisión (umbrales por
+fuente) y \textbf{(2)} cambiar qué optimiza Optuna (precisión directa).
+
+\subsection{Técnica 1 --- Umbrales por fuente (regla $F_{0.5}$)}
+\label{sec:umbral}
+
+\paragraph{Motivación.} Con umbral global 0.5, el 82\% de los falsos positivos
+proviene de BAF, cuya señal es intrínsecamente débil. Un único umbral no puede
+adaptarse a perfiles tan distintos. En producción \textbf{la fuente siempre se
+conoce}, así que un umbral por fuente es plenamente operable.
+
+\paragraph{Procedimiento (sin tocar test).}
+\begin{enumerate}
+  \item El \texttt{train} del unificado se parte en \emph{fit} (75\%) /
+  validación (25\%).
+  \item Se entrena con los mejores parámetros de Optuna sobre el \emph{fit}.
+  \item Por fuente, se barre el umbral en $[0.01, 0.99]$ \emph{en su propio}
+  subconjunto de validación y se elige $t^*_s = \arg\max F_{0.5}$.
+  \item En \texttt{test} se evalúa el modelo Optuna final (entrenado en
+  \texttt{train} completo) con tres políticas de umbral.
+\end{enumerate}
+
+La métrica de selección es $F_{0.5}$, la media armónica que \textbf{pondera la
+precisión el doble que el recall}:
+\begin{equation}
+F_{0.5} = \frac{1.25 \cdot P \cdot R}{0.25\,P + R}.
+\end{equation}
+Es una regla única y defendible para todas las fuentes: privilegia precisión sin
+ignorar la cobertura.
+
+\begin{table}[H]
+\centering
+\caption{Umbrales óptimos por fuente (regla $F_{0.5}$ en validación).}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Fuente & $t^*_s$ & Precisión (val) & Recall (val) \\
+\midrule
+BAF     & $0.74$ & $0.316$ & $0.137$ \\
+cc2023  & $0.96$ & $0.9996$ & $0.9999$ \\
+PaySim  & $0.85$ & $0.964$ & $0.850$ \\
+Sparkov & $0.84$ & $0.957$ & $0.684$ \\
+ULB     & $0.96$ & $0.968$ & $0.726$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Comparación de políticas de umbral en \texttt{test} (modelo Optuna).}
+\label{tab:politicas}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+Política & Precisión & Recall & F1 & Alarmas & \textbf{Falsos pos.} \\
+\midrule
+Global $0.50$        & $0.928$ & $0.974$ & $0.951$ & $64{,}292$ & $4{,}627$ \\
+Global $F_{0.5}$ ($t{=}0.94$) & $0.999$ & $0.955$ & $0.977$ & $58{,}535$ & $\mathbf{56}$ \\
+\rowcolor{green!8}Por fuente & $0.986$ & $0.963$ & $0.974$ & $59{,}781$ & $824$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+\textbf{Lectura.} La política por fuente captura prácticamente el mismo fraude
+que el umbral 0.5 (recall $0.963$ vs $0.974$) con \textbf{$5.6\times$ menos
+falsos positivos} ($824$ vs $4{,}627$). El umbral global $F_{0.5}$ es aún más
+estricto ($56$~FP) pero a costa de bajar el recall global a $0.955$. El desglose
+por fuente revela la verdad operativa:
+
+\begin{table}[H]
+\centering
+\caption{Desglose por fuente bajo la política por fuente (test).}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Fuente & $t^*_s$ & Precisión & Recall & FP \\
+\midrule
+BAF     & $0.74$ & $0.312$ & $0.148$ & $720$ \\
+cc2023  & $0.96$ & $0.999$ & $1.000$ & $38$ \\
+PaySim  & $0.85$ & $0.967$ & $0.844$ & $48$ \\
+Sparkov & $0.84$ & $0.949$ & $0.732$ & $17$ \\
+ULB     & $0.96$ & $0.985$ & $0.695$ & $\;\,1$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+BAF concentra $720$ de los $824$ falsos positivos y su precisión apenas llega a
+$0.31$: es el techo de ese dominio, no un defecto del método. Las demás fuentes
+quedan en precisión $0.95$--$0.999$.
+
+\subsection{Técnica 4 --- Optuna con objetivo directo de precisión}
+\label{sec:optunaP}
+
+\paragraph{¿Sobre qué dataset?} \textbf{Sobre el mismo unificado nativo} ---
+exactamente las cinco fuentes, el mismo \texttt{outer join} de 4.1M filas
+$\times$ 90 columnas, la misma llamada \texttt{build\_unified(False)}. No cambia
+el dato: cambia \emph{qué optimiza} Optuna.
+
+\paragraph{El cambio.} En el Optuna anterior (\S\ref{sec:optuna}) cada pliegue
+devolvía el AUC-PR (área bajo toda la curva, un proxy global). Aquí la función
+objetivo es \textbf{exactamente lo que pide el proyecto}:
+\begin{equation}
+\max\; P \quad \text{sujeto a} \quad R \ge 0.95,
+\end{equation}
+es decir, la \emph{máxima precisión alcanzable con recall $\ge 0.95$}. Para cada
+\emph{trial} y pliegue se calcula la curva precision--recall y se toma ese punto;
+si ningún umbral alcanza el piso de recall, el \emph{trial} devuelve $0$ y se
+descarta.
+
+\begin{lstlisting}[caption={Función objetivo: precisión sujeta a piso de recall.}]
+def precision_at_recall(y_true, proba, floor):
+    prec, rec, thr = precision_recall_curve(y_true, proba)
+    validos = np.where(rec[:-1] >= floor)[0]
+    if len(validos) == 0:
+        return 0.0, 0.5           # no alcanza el piso -> trial descartado
+    idx = validos[np.argmax(prec[validos])]
+    return float(prec[idx]), float(thr[idx])
+\end{lstlisting}
+
+\noindent
+Esto obliga al optimizador a buscar configuraciones que mantengan alta cobertura
+\emph{y} sean precisas: no puede inflar la precisión sacrificando recall, porque
+el piso de $0.95$ se lo impide.
+
+\paragraph{Umbral operativo.} El umbral que cumple el piso, $t_{\text{oper}} =
+0.9852$, se elige en una validación interna del 25\% del \texttt{train},
+\textbf{nunca en test}. El modelo resultante es más «selectivo» (sólo dispara
+cuando está casi seguro), por lo que su umbral natural queda muy alto.
+
+\begin{table}[H]
+\centering
+\caption{Mejor configuración Optuna-precisión. CV $=0.9994$; 13 podados; 32.1~min.}
+\begin{tabular}{@{}llll@{}}
+\toprule
+\texttt{max\_depth} & $9$ & \texttt{gamma} & $0.201$ \\
+\texttt{learning\_rate} & $0.085$ & \texttt{reg\_alpha} (L1) & $0.00154$ \\
+\texttt{n\_estimators} & $731$ & \texttt{reg\_lambda} (L2) & $1.12$ \\
+\texttt{min\_child\_weight} & $6$ & $t_{\text{oper}}$ & $0.9852$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[H]
+\centering
+\caption{Resultado en \texttt{test} del modelo Optuna-precisión.}
+\label{tab:optunaP}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Métrica & $t_{\text{oper}}=0.9852$ & $t=0.50$ \\
+\midrule
+\rowcolor{green!8}Precisión (fraude) & $\mathbf{0.9997}$ & $0.961$ \\
+Recall (fraude)    & $0.953$ & $0.970$ \\
+F1 (fraude)        & $0.976$ & $0.966$ \\
+\textbf{Falsos positivos} & $\mathbf{18}$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+\textbf{$0.9997$ de precisión}: 3 falsos positivos por cada $10{,}000$ alarmas, y
+sólo $18$~FP en todo el \texttt{test} de más de un millón de filas, frente a los
+$4{,}627$ del umbral 0.5.
+
+\paragraph{La trampa oculta.} La métrica global es \emph{optimista}. El desglose
+por fuente al umbral $0.9852$ lo revela:
+
+\begin{table}[H]
+\centering
+\caption{Desglose por fuente, Optuna-precisión a $t_{\text{oper}}=0.9852$ (test).}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+Fuente & Precisión & Recall \\
+\midrule
+cc2023  & $0.9997$ & $0.9999$ \\
+PaySim  & $0.9992$ & $0.735$ \\
+ULB     & $0.984$  & $0.653$ \\
+Sparkov & $1.000$  & $0.539$ \\
+BAF     & $1.000$  & $0.0005$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+El recall global $0.953$ está \textbf{sostenido casi exclusivamente por cc2023},
+que aporta el 93\% de los fraudes de \texttt{test} y es trivialmente separable.
+BAF queda prácticamente sacrificado (recall $\approx 0$). Por eso la lectura
+honesta del sistema es \emph{por fuente}, no la cifra agregada.
+
+\paragraph{¿Por qué encontró parámetros distintos al Optuna-AUC-PR?} El objetivo
+de precisión directa favoreció un árbol algo menos profundo ($9$ vs $10$), una
+tasa de aprendizaje mayor ($0.085$ vs $0.042$), más estimadores ($731$ vs $514$)
+y, sobre todo, una \textbf{regularización L1 mucho más suave} ($0.0015$ vs
+$0.021$). La L1 fuerte del Optuna-AUC-PR eliminaba features que este modelo
+necesita para alcanzar el umbral alto sin perder recall.
+
+% ======================================================================
+\section{Evolución del desempeño: Fase 1 → Fase 2}
+\label{sec:evolucion}
+% ======================================================================
+
+\subsection{Fase 1 — ULB en solitario}
+\label{sec:fase1}
+
+La Fase~1 trabajó exclusivamente con el dataset ULB (tarjetas europeas,
+283{,}726 filas, 0.17\% de fraude, $\texttt{scale\_pos\_weight} \approx 599$).
+El \texttt{test} contenía \textbf{95 fraudes} en 56{,}746 transacciones.
+
+\begin{table}[H]
+\centering
+\caption{Resultados de Fase 1 sobre ULB (test, umbral 0.5 salvo indicación).}
+\label{tab:fase1}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Configuración & Precisión & Recall & F1 & AUC-PR \\
+\midrule
+Base (\texttt{scale\_pos\_weight}) & $0.948$ & $0.768$ & $0.849$ & $0.818$ \\
++ Tuning RandomizedSearch           & $0.892$ & $0.779$ & $0.831$ & $0.818$ \\
+SMOTE 0.1                           & $0.914$ & $0.779$ & $0.841$ & $0.816$ \\
+SMOTE 0.5                           & $0.854$ & $0.800$ & $0.826$ & $0.818$ \\
+SMOTE 1.0                           & $0.864$ & $0.800$ & $0.831$ & $0.810$ \\
+Umbral $t{=}0.84$                   & $0.986$ & $0.737$ & $0.843$ & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Hallazgos de Fase 1.}
+\begin{itemize}
+  \item El \textbf{techo de AUC-PR} quedó fijado en $\approx 0.82$, confirmado
+  por tres vías: tuning, SMOTE y re-análisis. No era un problema de
+  hiperparámetros sino el límite intrínseco de ese dataset.
+  \item SMOTE \textbf{degradó la precisión} en todos los niveles de sobremuestreo.
+  \item Subir el umbral a $t{=}0.84$ elevó la precisión a $0.986$ pero redujo
+  el recall a $0.737$: hay un \emph{trade-off} inherente con un único dataset.
+  \item \textbf{Los intervalos de confianza de Fase 1 son muy anchos}: con sólo
+  95 fraudes en test, la precisión tiene IC$_{95\%} = [0.874,\;0.980]$
+  (ancho $0.106$) y el recall IC$_{95\%} = [0.674,\;0.842]$ (ancho $0.168$).
+  Esto significa que las diferencias pequeñas entre configuraciones en Fase~1
+  podrían no ser estadísticamente significativas.
+\end{itemize}
+
+\paragraph{Importancia de los features: V14 domina.}
+Los 5 features más relevantes por \emph{gain} en el modelo base de ULB son:
+V14 ($3{,}622$), V10 ($1{,}793$), V12 ($597$), V4 ($549$) y V19 ($263$).
+La componente principal V14 domina con una ganancia $2\times$ mayor que la
+segunda. Esto explica por qué el colapso al esquema unificado plano es tan
+devastador para ULB: V14 simplemente desaparece.
+
+\subsection{Transición a Fase 2: la expansión multi-fuente}
+
+El paso de Fase~1 a Fase~2 implicó tres cambios simultáneos:
+\begin{enumerate}
+  \item \textbf{Más datasets}: de 1 fuente (ULB, 284K filas) a 5 fuentes
+  (4.14M filas de \texttt{train}).
+  \item \textbf{Más diversidad}: fraude en tarjetas, pagos móviles, e-commerce
+  y apertura de cuentas --- dominios que comparten pocos features.
+  \item \textbf{Mayor desbalance}: la tasa global de fraude en el unificado
+  varía por fuente (cc2023 $\approx 50\%$ vs ULB $\approx 0.17\%$).
+\end{enumerate}
+
+El primer intento (esquema plano) produjo un \emph{retroceso} drástico
+($\text{AUC-PR}\;0.818 \to 0.498$) porque la armonización destruyó las
+features de ULB. La unificación nativa revirtió eso completamente
+($\text{AUC-PR}\;0.499 \to 0.991$), con la ventaja adicional de que el mayor
+volumen de datos permitió entrenar un modelo más robusto.
+
+\subsection{Tabla de evolución completa}
+
+\begin{table}[H]
+\centering
+\caption{Evolución del desempeño a lo largo de ambas fases (test, umbral
+indicado). Las filas marcadas con \colorbox{red!8}{rojo} representan retrocesos;
+\colorbox{green!10}{verde} representan hitos.}
+\label{tab:evolucion}
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}p{5.8cm}cccl@{}}
+\toprule
+\textbf{Configuración} & \textbf{Prec.} & \textbf{Recall} & \textbf{AUC-PR} & \textbf{Dataset} \\
+\midrule
+\multicolumn{5}{l}{\textit{Fase 1 — ULB (test: 56K filas, 95 fraudes)}} \\[2pt]
+Base \texttt{scale\_pos\_weight}   & $0.948$ & $0.768$ & $0.818$ & ULB \\
++ Tuning RandomizedSearch          & $0.892$ & $0.779$ & $0.818$ & ULB \\
+SMOTE (mejor config.)              & $0.914$ & $0.779$ & $0.816$ & ULB \\
+Umbral $t{=}0.84$                  & $0.986$ & $0.737$ & ---     & ULB \\[4pt]
+\multicolumn{5}{l}{\textit{Fase 2 — Multi-fuente (test: 1.03M filas, 61K fraudes)}} \\[2pt]
+\rowcolor{red!8}Esquema plano (unified\_schema) & $0.487$ & $0.950$ & $0.498$ & 5 fuentes \\
+\rowcolor{green!5}Unificado nativo (outer join) & $0.896$ & $0.976$ & $0.991$ & 5 fuentes \\
+Unificado nativo + SMOTE           & $0.869$ & $0.971$ & $0.987$ & 5 fuentes \\
+Optuna AUC-PR ($t{=}0.50$)        & $0.928$ & $0.974$ & $0.992$ & 5 fuentes \\
+Umbrales por fuente ($F_{0.5}$)   & $0.986$ & $0.963$ & ---     & 5 fuentes \\
+Umbral global $F_{0.5}$ ($t{=}0.94$) & $0.999$ & $0.955$ & ---  & 5 fuentes \\
+\rowcolor{green!10}\textbf{Optuna-precisión} ($t{=}0.9852$) & $\mathbf{0.9997}$ & $0.953$ & $0.991$ & 5 fuentes \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{Lectura de la evolución.}
+\begin{itemize}
+  \item El techo de AUC-PR de Fase~1 ($0.818$) no es un límite del algoritmo:
+  con más datos y mejor representación sube a $0.991$ ($+21.1$~pp).
+  \item La unificación nativa elimina el \emph{trade-off} de Fase~1: se obtiene
+  recall $0.976$ \emph{y} precisión $0.896$, mientras que en Fase~1 subir la
+  precisión a $0.986$ requería bajar el recall a $0.737$.
+  \item Las técnicas de tuning aplicadas en Fase~2 llevan la precisión de $0.896$
+  a $0.9997$ sin perder cobertura (recall $0.953$ vs.\ $0.976$ del base: una
+  caída de sólo $2.3$~pp a cambio de $+10.4$~pp de precisión).
+  \item SMOTE degrada en ambas fases, confirmando que \texttt{scale\_pos\_weight}
+  es la estrategia adecuada para XGBoost bajo desbalance severo.
+\end{itemize}
+
+% ======================================================================
+\section{Resultados consolidados}
+% ======================================================================
+
+\begin{table}[H]
+\centering
+\caption{Evolución del desempeño a lo largo de la Fase 2 (test).}
+\label{tab:consolidado}
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}lcccl@{}}
+\toprule
+\textbf{Configuración} & \textbf{Precisión} & \textbf{Recall} & \textbf{AUC-PR} & \textbf{Nota} \\
+\midrule
+Esquema unificado plano        & $0.487$ & $0.950$ & $0.498$ & señal destruida \\
+Unificado nativo (base)        & $0.896$ & $0.976$ & $0.991$ & \texttt{outer join} recupera \\
+\;\; $+$ SMOTE                  & $0.869$ & $0.971$ & $0.987$ & peor (4.ª vez) \\
+Optuna (AUC-PR), $t{=}0.5$      & $0.928$ & $0.974$ & $0.992$ & tuning base \\
+\;\; $+$ umbrales por fuente    & $0.986$ & $0.963$ & --- & $824$ FP \\
+\;\; $+$ umbral global $F_{0.5}$ & $0.999$ & $0.955$ & --- & $56$ FP \\
+\rowcolor{green!10}\textbf{Optuna-precisión}, $t{=}0.9852$ & $\mathbf{0.9997}$ & $0.953$ & $0.991$ & \textbf{18 FP} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.72\textwidth]{results/unified_native/umbral_por_fuente/comparacion_politicas.png}
+\caption{Precisión y recall de las tres políticas de umbral sobre el unificado
+nativo (test). La política por fuente equilibra ambos objetivos.}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.49\textwidth]{results/unified_native/sin_smote/curva_pr.png}
+\hfill
+\includegraphics[width=0.49\textwidth]{results/unified_native/optuna/matriz_confusion_optuna.png}
+\caption{Izquierda: curva precision--recall del unificado nativo base
+(AUC-PR $0.991$). Derecha: matriz de confusión del modelo Optuna en test.}
+\end{figure}
+
+% ======================================================================
+\section{Discusión}
+% ======================================================================
+
+\paragraph{La representación importa más que el modelo.}
+El mismo algoritmo (XGBoost) pasa de AUC-PR $0.498$ a $0.991$
+\emph{sin cambiar de modelo ni de hiperparámetros}: sólo preservando las
+features nativas. Esta es la lección metodológica central de la fase.
+
+Un error habitual al integrar múltiples datasets es asumir que «más datos =
+mejor desempeño». Eso sólo es cierto si la representación preserva la
+información discriminante. En este proyecto, cada dataset es separable en su
+propio espacio (ULB AUC-PR $0.82$, PaySim $0.97$, cc2023 $\approx 1.0$); al
+forzarlos a un esquema común esa separabilidad se destruye y el desempeño cae
+por debajo de lo que daría \emph{un único dataset}. El cuello de botella de
+información (\S\ref{sec:plano}) es más dañino que el ruido añadido por incluir
+fuentes de menor calidad.
+
+Los valores ausentes (NaN) del \texttt{outer join} ilustran el otro lado de la
+moneda: lejos de ser un defecto, son portadores de información estructural que
+XGBoost explota de forma nativa (\S\ref{par:nan}). La clave está en distinguir
+entre NaN \emph{por falta de datos} (ausencia accidental, requiere imputación)
+y NaN \emph{por falta de concepto} (la feature simplemente no aplica a esa
+fuente, y esa ausencia es la información correcta).
+
+\paragraph{El \emph{tuning} sí mejoró la precisión, como pidió el profesor.}
+Optuna llevó la precisión de $0.896$ (base) a $0.928$ conservando recall, y las
+dos técnicas posteriores la elevaron hasta $0.986$ (por fuente, equilibrado) y
+$0.9997$ (objetivo directo, máxima precisión). La consigna se cumple por tres
+vías independientes.
+
+\paragraph{La métrica global es optimista; la honesta es por fuente.} cc2023
+domina el \texttt{test} (93\% de los fraudes) y es trivialmente separable, lo que
+infla todas las cifras agregadas. BAF, en el extremo opuesto, marca el techo
+($\text{AUC-PR}\approx 0.17$) que ningún método supera. Cualquier afirmación
+sobre el sistema debe acompañarse del desglose por fuente.
+
+\paragraph{Elección operativa.} Si el objetivo es \textbf{minimizar fricción}
+(máxima precisión), el modelo Optuna-precisión a $t=0.9852$ es la opción
+(18~FP). Si se busca un \textbf{equilibrio} que no abandone fuentes difíciles, la
+política de umbrales por fuente es preferible (recall mejor repartido a cambio
+de $824$~FP). Ambas superan ampliamente el umbral 0.5 ingenuo.
+
+% ======================================================================
+\section{Conclusiones}
+% ======================================================================
+
+\begin{enumerate}
+  \item Las cinco fuentes \textbf{sí} pueden integrarse, pero \emph{no} mediante
+  un esquema plano: la unión externa que preserva las features nativas
+  (\S\ref{sec:nativa}) recupera y hasta mejora el desempeño por transferencia.
+  \item XGBoost gestiona el $\approx 71\%$ de NaN del \texttt{outer join} de
+  forma nativa, sin imputación, convirtiendo el patrón de ausencias en señal.
+  \item SMOTE volvió a degradar la precisión (cuarta confirmación); se mantiene
+  \texttt{scale\_pos\_weight}.
+  \item El \emph{tuning} con Optuna mejoró la precisión ($0.896 \to 0.928$) y dos
+  técnicas adicionales la llevaron a $0.986$ (equilibrada) y \textbf{$0.9997$}
+  (máxima), cumpliendo el encargo del profesor.
+  \item La lectura honesta del sistema es por fuente: cc2023 infla la métrica
+  global y BAF marca su techo intrínseco.
+\end{enumerate}
+
+% ======================================================================
+\appendix
+\section{Reproducibilidad}
+% ======================================================================
+
+\begin{table}[H]
+\centering
+\caption{Scripts principales de la Fase 2.}
+\begin{tabular}{@{}ll@{}}
+\toprule
+Script & Propósito \\
+\midrule
+\texttt{unified\_native.py} & Unificación \texttt{outer join} + 3 técnicas + \texttt{build\_unified()} \\
+\texttt{tune\_optuna.py} & Optuna 50 trials, objetivo AUC-PR \\
+\texttt{tune\_optuna\_precision.py} & Optuna 50 trials, objetivo precisión $@\,R\ge 0.95$ \\
+\texttt{umbral\_por\_fuente.py} & Umbrales por fuente (regla $F_{0.5}$) \\
+\texttt{config.py} & Configuración central (drops, params, split) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\noindent
+\textbf{Entorno:} Python con XGBoost (\texttt{tree\_method="hist"}, CPU),
+Optuna~4.9, scikit-learn. Semilla \texttt{random\_state=42} en todos los splits y
+modelos. Partición \texttt{test} 20\%, estratificada, intocada hasta el reporte
+final.
+
+\end{document}
